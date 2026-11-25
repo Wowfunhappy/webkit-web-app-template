@@ -447,6 +447,9 @@ typedef NS_ENUM(NSInteger, WebAppEditCommand) {
 @property(nonatomic, retain) NSMutableArray *history;
 @property(nonatomic, retain) NSMenu *historyMenu;
 @property(nonatomic, retain) NSURL *homeURL;
+/* Set only by --check-webkit: replaces the bundle's userContent files. */
+@property(nonatomic, copy) NSString *userCSSOverride;
+@property(nonatomic, copy) NSString *userJavaScriptOverride;
 @property(nonatomic, retain) id websiteDataStore;
 @property(nonatomic, retain) id processPool;
 @property(nonatomic, retain) WebAppGeolocationProvider *geolocationProvider;
@@ -1376,8 +1379,8 @@ static BOOL ConfigureAutomaticPermissions(id configuration, id dataStoreDelegate
 
     NSBundle *bundle = [NSBundle mainBundle];
     NSString *cssPath = [bundle pathForResource:@"userContent" ofType:@"css"];
-    NSString *css = [NSString stringWithContentsOfFile:cssPath
-                                              encoding:NSUTF8StringEncoding error:NULL];
+    NSString *css = owner.userCSSOverride ?:
+        [NSString stringWithContentsOfFile:cssPath encoding:NSUTF8StringEncoding error:NULL];
     if ([css length]) {
         NSString *source = [NSString stringWithFormat:
             @"(function(){var s=document.getElementById('__web_app_user_css');"
@@ -1391,8 +1394,8 @@ static BOOL ConfigureAutomaticPermissions(id configuration, id dataStoreDelegate
     }
 
     NSString *jsPath = [bundle pathForResource:@"userContent" ofType:@"js"];
-    NSString *js = [NSString stringWithContentsOfFile:jsPath
-                                             encoding:NSUTF8StringEncoding error:NULL];
+    NSString *js = owner.userJavaScriptOverride ?:
+        [NSString stringWithContentsOfFile:jsPath encoding:NSUTF8StringEncoding error:NULL];
     if ([js length]) {
         id script = [[userScriptClass alloc] initWithSource:js injectionTime:1
                                            forMainFrameOnly:YES];
@@ -2819,6 +2822,12 @@ int main(int argc, const char *argv[])
                 [probeDelegate setConfiguration:probeConfiguration];
                 [probeDelegate setHomeURL:[NSURL URLWithString:
                     @"https://example.com/"]];
+                /* Exercise the real injection path independent of this bundle's
+                   (often empty) userContent files. */
+                NSString *expectedCSS = @"html{--web-app-user-content-probe:1}";
+                [probeDelegate setUserCSSOverride:expectedCSS];
+                [probeDelegate setUserJavaScriptOverride:
+                    @"window.__webAppUserContentProbe = true;"];
                 BrowserWindowController *probeBrowser = [[BrowserWindowController alloc]
                     initWithOwner:probeDelegate URL:[NSURL URLWithString:@"about:blank"]];
                 [[probeDelegate browsers] addObject:probeBrowser];
@@ -2829,11 +2838,6 @@ int main(int argc, const char *argv[])
                 fullScreenEligible = ([[probeBrowser window] collectionBehavior] &
                                       NSWindowCollectionBehaviorFullScreenPrimary) != 0;
 
-                id probeScript = [[scriptClass alloc]
-                    initWithSource:@"window.__webAppUserContentProbe = true;"
-                    injectionTime:1 forMainFrameOnly:YES];
-                [[[[probeBrowser webView] configuration] userContentController]
-                    addUserScript:probeScript];
                 [probeBrowser setNavigationFinished:NO];
                 [[probeBrowser webView] loadHTMLString:
                     @"<!doctype html><meta charset='utf-8'><title>Web App Probe</title>"
@@ -2848,10 +2852,6 @@ int main(int argc, const char *argv[])
                 [probeDelegate.geolocationProvider install];
                 [probeDelegate.geolocationProvider startUpdating];
 
-                NSString *cssPath = [[NSBundle mainBundle]
-                    pathForResource:@"userContent" ofType:@"css"];
-                NSString *expectedCSS = [NSString stringWithContentsOfFile:cssPath
-                    encoding:NSUTF8StringEncoding error:NULL];
                 NSString *contentProbe = [NSString stringWithFormat:
                     @"(function(){var s=document.getElementById('__web_app_user_css');"
                      "return [!!s&&s.textContent===%@,"
