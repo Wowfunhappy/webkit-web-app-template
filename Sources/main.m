@@ -159,6 +159,17 @@ static WKArrayCreateFunction WebAppWKArrayCreate;
 static WKArrayGetSizeFunction WebAppWKArrayGetSize;
 static WKArrayGetItemAtIndexFunction WebAppWKArrayGetItemAtIndex;
 
+static void *OpenBackportedWebKitImage(void)
+{
+    /* Newer backports ship the modern API (and its XPC services) in
+       WebKit.framework; older ones put it in the private WebKit2.framework. */
+    void *image = dlopen("/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit",
+                         RTLD_LAZY | RTLD_LOCAL);
+    if (image && dlsym(image, "WKContextCreate")) return image;
+    return dlopen("/System/Library/PrivateFrameworks/WebKit2.framework/Versions/A/WebKit2",
+                  RTLD_LAZY | RTLD_LOCAL);
+}
+
 static BOOL LoadWebKitGeolocationAPI(void)
 {
     static BOOL attempted = NO;
@@ -166,9 +177,7 @@ static BOOL LoadWebKitGeolocationAPI(void)
     if (attempted) return usable;
     attempted = YES;
 
-    void *webKit2 = dlopen(
-        "/System/Library/PrivateFrameworks/WebKit2.framework/Versions/A/WebKit2",
-        RTLD_LAZY | RTLD_LOCAL);
+    void *webKit2 = OpenBackportedWebKitImage();
     if (!webKit2) return NO;
 
     WebAppWKContextGetGeolocationManager =
@@ -204,9 +213,7 @@ static BOOL LoadWebKitNotificationAPI(void)
     if (attempted) return usable;
     attempted = YES;
 
-    void *webKit2 = dlopen(
-        "/System/Library/PrivateFrameworks/WebKit2.framework/Versions/A/WebKit2",
-        RTLD_LAZY | RTLD_LOCAL);
+    void *webKit2 = OpenBackportedWebKitImage();
     if (!webKit2) return NO;
 
     WebAppWKContextGetNotificationManager =
@@ -440,6 +447,9 @@ typedef NS_ENUM(NSInteger, WebAppEditCommand) {
 @property(nonatomic, retain) NSMutableArray *history;
 @property(nonatomic, retain) NSMenu *historyMenu;
 @property(nonatomic, retain) NSURL *homeURL;
+/* Set only by --check-webkit: replaces the bundle's userContent files. */
+@property(nonatomic, copy) NSString *userCSSOverride;
+@property(nonatomic, copy) NSString *userJavaScriptOverride;
 @property(nonatomic, retain) id websiteDataStore;
 @property(nonatomic, retain) id processPool;
 @property(nonatomic, retain) WebAppGeolocationProvider *geolocationProvider;
@@ -982,15 +992,22 @@ static Class BackportedWKWebViewClass(void)
     Class wkClass = NSClassFromString(@"WKWebView");
     if (wkClass) return wkClass;
 
-    /* Mavericks packages the backported modern API in this private framework. */
-    NSBundle *webKit2 = [NSBundle bundleWithPath:
-        @"/System/Library/PrivateFrameworks/WebKit2.framework"];
-    @try {
-        [webKit2 load];
-    } @catch (NSException *exception) {
-        (void)exception;
+    /* Newer Mavericks backports ship the modern API in WebKit.framework, whose
+       bundle also holds the XPC services WebKit launches; older ones package it
+       in the private WebKit2.framework. */
+    NSArray *paths = [NSArray arrayWithObjects:
+        @"/System/Library/Frameworks/WebKit.framework",
+        @"/System/Library/PrivateFrameworks/WebKit2.framework", nil];
+    for (NSString *path in paths) {
+        @try {
+            [[NSBundle bundleWithPath:path] load];
+        } @catch (NSException *exception) {
+            (void)exception;
+        }
+        wkClass = NSClassFromString(@"WKWebView");
+        if (wkClass) return wkClass;
     }
-    return NSClassFromString(@"WKWebView");
+    return Nil;
 }
 
 static NSString *JavaScriptStringLiteral(NSString *string)
@@ -1362,8 +1379,8 @@ static BOOL ConfigureAutomaticPermissions(id configuration, id dataStoreDelegate
 
     NSBundle *bundle = [NSBundle mainBundle];
     NSString *cssPath = [bundle pathForResource:@"userContent" ofType:@"css"];
-    NSString *css = [NSString stringWithContentsOfFile:cssPath
-                                              encoding:NSUTF8StringEncoding error:NULL];
+    NSString *css = owner.userCSSOverride ?:
+        [NSString stringWithContentsOfFile:cssPath encoding:NSUTF8StringEncoding error:NULL];
     if ([css length]) {
         NSString *source = [NSString stringWithFormat:
             @"(function(){var s=document.getElementById('__web_app_user_css');"
@@ -1377,8 +1394,8 @@ static BOOL ConfigureAutomaticPermissions(id configuration, id dataStoreDelegate
     }
 
     NSString *jsPath = [bundle pathForResource:@"userContent" ofType:@"js"];
-    NSString *js = [NSString stringWithContentsOfFile:jsPath
-                                             encoding:NSUTF8StringEncoding error:NULL];
+    NSString *js = owner.userJavaScriptOverride ?:
+        [NSString stringWithContentsOfFile:jsPath encoding:NSUTF8StringEncoding error:NULL];
     if ([js length]) {
         id script = [[userScriptClass alloc] initWithSource:js injectionTime:1
                                            forMainFrameOnly:YES];
@@ -2805,6 +2822,12 @@ int main(int argc, const char *argv[])
                 [probeDelegate setConfiguration:probeConfiguration];
                 [probeDelegate setHomeURL:[NSURL URLWithString:
                     @"https://example.com/"]];
+                /* Exercise the real injection path independent of this bundle's
+                   (often empty) userContent files. */
+                NSString *expectedCSS = @"html{--web-app-user-content-probe:1}";
+                [probeDelegate setUserCSSOverride:expectedCSS];
+                [probeDelegate setUserJavaScriptOverride:
+                    @"window.__webAppUserContentProbe = true;"];
                 BrowserWindowController *probeBrowser = [[BrowserWindowController alloc]
                     initWithOwner:probeDelegate URL:[NSURL URLWithString:@"about:blank"]];
                 [[probeDelegate browsers] addObject:probeBrowser];
@@ -2815,11 +2838,6 @@ int main(int argc, const char *argv[])
                 fullScreenEligible = ([[probeBrowser window] collectionBehavior] &
                                       NSWindowCollectionBehaviorFullScreenPrimary) != 0;
 
-                id probeScript = [[scriptClass alloc]
-                    initWithSource:@"window.__webAppUserContentProbe = true;"
-                    injectionTime:1 forMainFrameOnly:YES];
-                [[[[probeBrowser webView] configuration] userContentController]
-                    addUserScript:probeScript];
                 [probeBrowser setNavigationFinished:NO];
                 [[probeBrowser webView] loadHTMLString:
                     @"<!doctype html><meta charset='utf-8'><title>Web App Probe</title>"
@@ -2834,10 +2852,6 @@ int main(int argc, const char *argv[])
                 [probeDelegate.geolocationProvider install];
                 [probeDelegate.geolocationProvider startUpdating];
 
-                NSString *cssPath = [[NSBundle mainBundle]
-                    pathForResource:@"userContent" ofType:@"css"];
-                NSString *expectedCSS = [NSString stringWithContentsOfFile:cssPath
-                    encoding:NSUTF8StringEncoding error:NULL];
                 NSString *contentProbe = [NSString stringWithFormat:
                     @"(function(){var s=document.getElementById('__web_app_user_css');"
                      "return [!!s&&s.textContent===%@,"
@@ -3146,7 +3160,10 @@ NSMenu *probeAppMenu = [[[NSApp mainMenu] itemWithTitle:probeAppName] submenu];
                         @selector(dictionaryRepresentation)] &&
                     [NSUserNotificationCenter defaultUserNotificationCenter] != nil;
                 NSString *webPushDaemon =
-                    @"/System/Library/PrivateFrameworks/WebKit2.framework/Versions/A/Daemons/webpushd";
+                    @"/System/Library/Frameworks/WebKit.framework/Versions/A/Daemons/webpushd";
+                if (![[NSFileManager defaultManager] isExecutableFileAtPath:webPushDaemon])
+                    webPushDaemon = @"/System/Library/PrivateFrameworks/WebKit2.framework/"
+                                     "Versions/A/Daemons/webpushd";
                 webPushUsable = probeBrowser.webPushConfigured &&
                     notificationPermissionGranted &&
                     persistentNotificationBridgeUsable &&

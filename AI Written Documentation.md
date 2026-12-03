@@ -6,7 +6,11 @@ not bundle Firefox or another browser engine. The executable targets Mac OS X
 10.9 Mavericks and dynamically uses the `WKWebView` API supplied by the
 installed WebKit backport, even though the Mavericks headers do not declare it.
 On Mavericks the template loads the modern Objective-C API from the installed
-`WebKit2.framework` at runtime, then resolves every WK class by name.
+`WebKit.framework` at runtime (falling back to `WebKit2.framework`, where older
+backports put it), then resolves every WK class by name. Current backports keep
+the API, its XPC services, and `webpushd` in `WebKit.framework`; loading the API
+from the `WebKit2.framework` shim makes WebKit look for its services there, and
+every page stays blank.
 
 ## Configure an app
 
